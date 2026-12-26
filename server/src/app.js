@@ -1,109 +1,306 @@
-import cors from 'cors';
-import express from 'express';
-import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
-import jwt from 'jsonwebtoken';
-import bcrypt from 'bcryptjs';
-import multer from 'multer';
-
-const app = express();
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
-
-app.use(helmet());
-app.use(cors({ origin: process.env.CLIENT_URL || 'http://localhost:5173', credentials: true }));
-app.use(express.json());
-app.use(rateLimit({ windowMs: 15 * 60 * 1000, max: 300 }));
-
+import cors from "cors";
+import express from "express";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
+import jwt from "jsonwebtoken";
+import bcrypt from "bcryptjs";
+import multer from "multer";
 const demoCompanies = [
-  { name: 'TCS', minCgpa: 6, branches: ['CSE', 'IT', 'ECE'], maxBacklogs: 1, package: '3.6 LPA' },
-  { name: 'Infosys', minCgpa: 6.5, branches: ['CSE', 'IT', 'ECE'], maxBacklogs: 0, package: '4.2 LPA' },
-  { name: 'Amazon', minCgpa: 7.5, branches: ['CSE', 'IT'], maxBacklogs: 0, package: '18 LPA' },
-  { name: 'Microsoft', minCgpa: 8, branches: ['CSE'], maxBacklogs: 0, package: '24 LPA' },
-  { name: 'Google', minCgpa: 8.5, branches: ['CSE'], maxBacklogs: 0, package: '28 LPA' }
+  {
+    name: "TCS",
+    minCgpa: 6,
+    branches: ["CSE", "IT", "ECE"],
+    maxBacklogs: 1,
+    package: "3.6 LPA",
+  },
+  {
+    name: "Infosys",
+    minCgpa: 6.5,
+    branches: ["CSE", "IT", "ECE"],
+    maxBacklogs: 0,
+    package: "4.2 LPA",
+  },
+  {
+    name: "Amazon",
+    minCgpa: 7.5,
+    branches: ["CSE", "IT"],
+    maxBacklogs: 0,
+    package: "18 LPA",
+  },
+  {
+    name: "Microsoft",
+    minCgpa: 8,
+    branches: ["CSE"],
+    maxBacklogs: 0,
+    package: "24 LPA",
+  },
+  {
+    name: "Google",
+    minCgpa: 8.5,
+    branches: ["CSE"],
+    maxBacklogs: 0,
+    package: "28 LPA",
+  },
 ];
-
-function signToken(user) {
-  return jwt.sign({ id: user.id, role: user.role }, process.env.JWT_SECRET || 'dev-secret', { expiresIn: '7d' });
+import { randomUUID, randomBytes } from "node:crypto";
+import { find, save, stats } from "./utils/db.js";
+import { extract, feedback } from "./review.js";
+const app = express();
+const secret = process.env.JWT_SECRET || randomBytes(32);
+if (
+  process.env.NODE_ENV === "production" &&
+  (process.env.JWT_SECRET || "").length < 32
+)
+  throw Error("Set a strong JWT_SECRET");
+app.use(
+  helmet(),
+  cors({ origin: process.env.CLIENT_URL || "http://localhost:5173" }),
+  express.json({ limit: "64kb" }),
+  rateLimit({ windowMs: 900000, max: 300 }),
+);
+const upload = multer({
+  limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 1 },
+});
+const wrap = (fn) => (req, res, next) =>
+  Promise.resolve(fn(req, res, next)).catch(next);
+function check(ok, message = "Check your input", status = 400) {
+  if (!ok) throw Object.assign(Error(message), { status });
 }
-
-function protect(req, res, next) {
-  const header = req.headers.authorization || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
-  if (!token) return res.status(401).json({ message: 'Authentication required' });
-  try {
-    req.user = jwt.verify(token, process.env.JWT_SECRET || 'dev-secret');
+function str(value, max = 100) {
+  check(typeof value === "string" && value.trim() && value.length <= max);
+  return value.trim();
+}
+const quiz = [
+  ["What is 15% of 240?", ["24", "36", "48"], 1],
+  ["Next number in 3, 6, 12, 24?", ["36", "42", "48"], 2],
+  ["Which data structure uses FIFO?", ["Queue", "Stack", "Heap"], 0],
+  ["Choose a synonym for concise.", ["Lengthy", "Brief", "Unclear"], 1],
+];
+const questions = [
+  "TCS • Tell me about your best project.",
+  "Amazon • How would you optimize a slow API endpoint?",
+  "Google • Design a placement notification service.",
+];
+const stages = ["Applied", "OA Scheduled", "Interview", "Selected", "Rejected"];
+function view(user) {
+  const { passwordHash, pdf, ...data } = user;
+  const { branch, cgpa, backlogs } = user.profile;
+  return {
+    ...data,
+    admin: user._id === process.env.ADMIN_ID,
+    ai: !!process.env.OPENAI_API_KEY,
+    stages,
+    questions,
+    quiz: quiz.map(([q, a]) => [q, a]),
+    companies: demoCompanies.map((c) => ({
+      ...c,
+      reasons: [
+        !c.branches.includes(branch) && "Branch: " + c.branches.join(", "),
+        cgpa < c.minCgpa && "CGPA ≥ " + c.minCgpa,
+        backlogs > c.maxBacklogs && "Backlogs ≤ " + c.maxBacklogs,
+      ].filter(Boolean),
+    })),
+  };
+}
+app.get("/api/health", (req, res) => res.json({ status: "ok" }));
+app.use("/api/auth", rateLimit({ windowMs: 600000, max: 30 }));
+for (const action of ["register", "login"])
+  app.post(
+    "/api/auth/" + action,
+    wrap(async (req, res) => {
+      const { name, password } = req.body || {};
+      const email = str(req.body?.email, 254).toLowerCase();
+      check(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), "Invalid email");
+      check(
+        typeof password === "string" &&
+          password.length >= 8 &&
+          Buffer.byteLength(password) <= 72,
+        "Use 8–72 bytes for your password",
+      );
+      let user = await find({ email });
+      if (action === "register") {
+        check(!user, "Email already registered", 409);
+        user = {
+          _id: randomUUID(),
+          version: 0,
+          email,
+          name: str(name),
+          passwordHash: await bcrypt.hash(password, 12),
+          profile: { branch: "CSE", cgpa: 0, backlogs: 0 },
+          jobs: [],
+          dsa: [],
+          attempts: [],
+          interviews: [],
+        };
+        await save(user, true);
+      } else
+        check(
+          user && (await bcrypt.compare(password, user.passwordHash)),
+          "Incorrect email or password",
+          401,
+        );
+      res.json({
+        token: jwt.sign({ sub: user._id }, secret, { expiresIn: "12h" }),
+        user: view(user),
+      });
+    }),
+  );
+app.use(
+  "/api",
+  wrap(async (req, res, next) => {
+    let id;
+    try {
+      id = jwt.verify(
+        (req.headers.authorization || "").replace(/^Bearer /, ""),
+        secret,
+      ).sub;
+    } catch {}
+    check(id, "Please sign in", 401);
+    req.student = await find({ _id: id });
+    check(req.student, "Please sign in", 401);
     next();
-  } catch {
-    res.status(401).json({ message: 'Invalid token' });
-  }
+  }),
+);
+app.get("/api/me", (req, res) => res.json(view(req.student)));
+app.get(
+  "/api/admin",
+  wrap(async (req, res) => {
+    check(view(req.student).admin, "Admin access required", 403);
+    res.json(await stats());
+  }),
+);
+function change(path, update, ...middleware) {
+  app.post(
+    "/api/" + path,
+    ...middleware,
+    wrap(async (req, res) => {
+      const u = req.student;
+      check(
+        Number(req.body?.version) === u.version,
+        "Refresh to load newer changes",
+        409,
+      );
+      await update(u, req.body, req.file);
+      u.version++;
+      await save(u);
+      res.json(view(u));
+    }),
+  );
 }
-
-app.get('/api/health', (req, res) => res.json({ status: 'ok', service: 'CampusConnect AI' }));
-
-app.post('/api/auth/register', async (req, res) => {
-  const { name, email, password, branch = 'CSE', cgpa = 0, backlogs = 0 } = req.body;
-  const hashedPassword = await bcrypt.hash(password, 12);
-  const user = { id: Date.now().toString(), name, email, role: 'student', branch, cgpa, backlogs, hashedPassword };
-  res.status(201).json({ user, token: signToken(user) });
+change("profile", (u, { name, branch, cgpa, backlogs }) => {
+  check(
+    cgpa !== "" &&
+      Number(cgpa) >= 0 &&
+      Number(cgpa) <= 10 &&
+      Number.isInteger(+backlogs) &&
+      +backlogs >= 0 &&
+      +backlogs <= 100,
+  );
+  u.name = str(name);
+  u.profile = {
+    branch: str(branch, 30).toUpperCase(),
+    cgpa: +cgpa,
+    backlogs: +backlogs,
+  };
 });
-
-app.post('/api/auth/login', async (req, res) => {
-  const user = { id: 'demo-user', name: 'Anshuman Sharma', email: req.body.email, role: 'student', branch: 'CSE', cgpa: 8.4, backlogs: 0 };
-  res.json({ user, token: signToken(user) });
+change("applications", (u, { company, role, status, id, remove }) => {
+  if (remove) {
+    u.jobs = u.jobs.filter((job) => job.id !== id);
+    return;
+  }
+  check(stages.includes(status));
+  if (id) {
+    const job = u.jobs.find((job) => job.id === id);
+    check(job);
+    job.status = status;
+  } else
+    u.jobs.unshift({
+      id: randomUUID(),
+      company: str(company),
+      role: str(role),
+      status,
+    });
 });
-
-app.get('/api/companies', protect, (req, res) => res.json(demoCompanies));
-
-app.get('/api/companies/eligibility', protect, (req, res) => {
-  const cgpa = Number(req.query.cgpa || 0);
-  const branch = String(req.query.branch || '').toUpperCase();
-  const backlogs = Number(req.query.backlogs || 0);
-  const results = demoCompanies.map(company => {
-    const reasons = [];
-    if (cgpa < company.minCgpa) reasons.push(`Minimum CGPA is ${company.minCgpa}`);
-    if (!company.branches.includes(branch)) reasons.push(`Eligible branches: ${company.branches.join(', ')}`);
-    if (backlogs > company.maxBacklogs) reasons.push(`Backlogs allowed: ${company.maxBacklogs}`);
-    return { company, eligible: reasons.length === 0, reasons };
+change("dsa", (u, { title, difficulty, id }) => {
+  if (id) {
+    u.dsa = u.dsa.filter((item) => item.id !== id);
+    return;
+  }
+  check(["Easy", "Medium", "Hard"].includes(difficulty));
+  const problem = str(title, 160);
+  check(
+    !u.dsa.some((x) => x.title.toLowerCase() === problem.toLowerCase()),
+    "Already logged",
+  );
+  u.dsa.unshift({
+    id: randomUUID(),
+    title: problem,
+    difficulty,
+    date: Date.now(),
   });
-  res.json(results);
 });
-
-app.get('/api/applications', protect, (req, res) => res.json([
-  { company: 'TCS', role: 'Ninja Engineer', status: 'Applied' },
-  { company: 'Amazon', role: 'SDE Intern', status: 'OA Scheduled' },
-  { company: 'Microsoft', role: 'Software Engineer Intern', status: 'Selected' }
-]));
-
-app.post('/api/applications', protect, (req, res) => res.status(201).json({ id: Date.now().toString(), ...req.body }));
-
-app.get('/api/dsa', protect, (req, res) => res.json({ easy: 128, medium: 142, hard: 44, dailyStreak: 21 }));
-app.put('/api/dsa', protect, (req, res) => res.json(req.body));
-
-app.get('/api/quizzes', protect, (req, res) => res.json([
-  { title: 'Quantitative Aptitude', questions: 25, timeLimit: 30 },
-  { title: 'Logical Reasoning', questions: 20, timeLimit: 25 },
-  { title: 'Verbal Ability', questions: 18, timeLimit: 20 }
-]));
-
-app.get('/api/interview-questions', protect, (req, res) => res.json([
-  { company: 'TCS', type: 'HR', question: 'Tell me about your best project.' },
-  { company: 'Amazon', type: 'Technical', question: 'How would you optimize a slow API endpoint?' },
-  { company: 'Google', type: 'System Design', question: 'Design a placement notification service.' }
-]));
-
-app.post('/api/resumes', protect, upload.single('resume'), (req, res) => {
-  res.status(201).json({ fileName: req.file?.originalname, url: 'cloudinary-url-placeholder', message: 'Resume uploaded' });
+change("quizzes", (u, { answers }) => {
+  check(
+    Array.isArray(answers) &&
+      answers.length === quiz.length &&
+      answers.every((a) => [0, 1, 2].includes(a)),
+  );
+  u.attempts.unshift({
+    date: Date.now(),
+    score: quiz.filter((q, i) => q[2] === answers[i]).length,
+  });
 });
-
-app.post('/api/ai/resume-review', protect, (req, res) => res.json({
-  atsScore: 86,
-  missingKeywords: ['REST APIs', 'MongoDB', 'JWT authentication', 'deployment'],
-  suggestions: ['Add measurable project impact', 'Add deployed links', 'Mention testing and validation']
-}));
-
-app.post('/api/ai/interview-feedback', protect, (req, res) => res.json({
-  feedback: 'Good structure. Add a measurable result and one technical trade-off.',
-  followUps: ['How did you secure the API?', 'How would you scale this project?']
-}));
-
+change(
+  "resumes",
+  async (u, b, file) => {
+    check(file?.buffer.subarray(0, 5).toString() === "%PDF-", "Select a PDF");
+    let content;
+    try {
+      content = await extract(file.buffer);
+    } catch {
+      check(false, "Could not read PDF");
+    }
+    check(content.length > 20, "Use a PDF with selectable text");
+    u.pdf = file.buffer.toString("base64");
+    u.resume = { name: str(file.originalname, 255), text: content };
+  },
+  upload.single("resume"),
+);
+app.get("/api/resumes", (req, res) => {
+  if (!req.student.pdf) return res.sendStatus(404);
+  res
+    .set("Cache-Control", "no-store")
+    .type("pdf")
+    .send(Buffer.from(req.student.pdf, "base64"));
+});
+change("ai/resume-review", async (u, b) => {
+  check(u.resume, "Upload your resume first");
+  u.resume.review = await feedback("resume", u.resume.text, b.ai === true);
+});
+change("ai/interview-feedback", async (u, { question, answer, ai }) => {
+  check(questions.includes(question));
+  const response = str(answer, 3000);
+  const review = await feedback(
+    "interview answer",
+    ai === true ? question + "\n" + response : response,
+    ai === true,
+  );
+  u.interviews.unshift({ question, answer: response, review });
+  u.interviews = u.interviews.slice(0, 20);
+});
+app.use((err, req, res, next) => {
+  if (err.code === 11000)
+    return res.status(409).json({ message: "Email already registered" });
+  if (err instanceof multer.MulterError)
+    return res.status(400).json({ message: "Upload one PDF up to 5 MB" });
+  if (
+    err.status === 400 ||
+    err.status === 409 ||
+    err.status === 401 ||
+    err.status === 403 ||
+    err.status === 502
+  )
+    return res.status(err.status).json({ message: err.message });
+  res.status(500).json({ message: "Request failed. Please retry." });
+});
 export default app;
