@@ -7,7 +7,9 @@
     "dev": "concurrently \"npm run client\" \"npm run server\"",
     "client": "npm --prefix client run dev",
     "server": "npm --prefix server run dev",
-    "install:all": "npm install && npm --prefix client install && npm --prefix server install"
+    "install:all": "npm install && npm --prefix client install && npm --prefix server install",
+    "test": "node --test server/test.mjs",
+    "build": "npm --prefix client run build"
   },
   "devDependencies": {
     "concurrently": "^9.1.0"
